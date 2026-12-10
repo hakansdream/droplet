@@ -1,0 +1,247 @@
+#!/bin/bash
+# ---------------------------------------------------------------------------
+# Pre-run check for the 3D droplet T-junction case (OpenFOAM 14).
+# Safe to run any time: it never starts the solver and never builds a mesh.
+#
+#   ./Allcheck             # run the checks and print a summary
+#   ./Allcheck --collect   # same, plus write preflight_report.txt with the
+#                          # v14 facts needed to write the dictionaries
+# ---------------------------------------------------------------------------
+cd "$(dirname "$0")" || exit 1
+source ./config.sh
+
+COLLECT=0
+[ "$1" = "--collect" ] && COLLECT=1
+
+ok=0; warn=0; fail=0
+pass() { echo "  [ OK ] $*"; ok=$((ok+1)); }
+wrn()  { echo "  [WARN] $*"; warn=$((warn+1)); }
+bad()  { echo "  [FAIL] $*"; fail=$((fail+1)); }
+
+# first shared library that contains the text $1 (nothing is loaded or run)
+lib_with() {
+    [ -n "$FOAM_LIBBIN" ] && [ -d "$FOAM_LIBBIN" ] || return 1
+    grep -l -a -m1 -- "$1" "$FOAM_LIBBIN"/*.so 2>/dev/null | head -1
+}
+
+# ------------------------------------------------------------------ 1
+echo "== OpenFOAM environment"
+if [ -z "$WM_PROJECT_DIR" ]; then
+    bad "OpenFOAM is not sourced in this shell"
+    found=$(ls -d /opt/openfoam*/etc/bashrc 2>/dev/null | tr '\n' ' ')
+    if [ -n "$found" ]; then
+        echo "         installed: $found"
+        echo "         -> source the openfoam$EXPECTED_VERSION one, then run ./Allcheck again"
+    else
+        echo "         no /opt/openfoam*/etc/bashrc found - is OpenFOAM $EXPECTED_VERSION installed?"
+    fi
+else
+    pass "WM_PROJECT_DIR = $WM_PROJECT_DIR"
+    if [ "$WM_PROJECT_VERSION" = "$EXPECTED_VERSION" ]; then
+        pass "OpenFOAM version = $WM_PROJECT_VERSION"
+    else
+        bad "this shell has OpenFOAM $WM_PROJECT_VERSION, the case needs $EXPECTED_VERSION (open a new shell and source openfoam$EXPECTED_VERSION)"
+    fi
+fi
+
+# ------------------------------------------------------------------ 2
+echo "== Required commands"
+for c in foamRun blockMesh checkMesh setFields decomposePar reconstructPar foamDictionary mpirun python3; do
+    if command -v "$c" >/dev/null 2>&1; then pass "$c -> $(command -v "$c")"; else bad "$c not found"; fi
+done
+for c in foamRun blockMesh; do
+    if command -v "$c" >/dev/null 2>&1; then
+        if "$c" -help >/dev/null 2>&1; then pass "$c -help works"; else bad "$c -help failed"; fi
+    fi
+done
+if command -v foamUnits >/dev/null 2>&1; then pass "foamUnits available (v14 units)"; else wrn "foamUnits not found"; fi
+
+# ------------------------------------------------------------------ 3
+echo "== What this OpenFOAM installation offers (looked up in the files, nothing is run)"
+if [ -n "$FOAM_LIBBIN" ] && [ -d "$FOAM_LIBBIN" ]; then
+    if [ -e "$FOAM_LIBBIN/lib${FOAM_SOLVER}Solver.so" ]; then
+        pass "solver module library lib${FOAM_SOLVER}Solver.so found"
+    elif [ -e "$FOAM_LIBBIN/lib${FOAM_SOLVER}.so" ]; then
+        pass "solver module library lib${FOAM_SOLVER}.so found"
+    else
+        v=$(ls "$FOAM_LIBBIN" 2>/dev/null | grep -i "vof" | tr '\n' ' ')
+        wrn "lib${FOAM_SOLVER}Solver.so not found. VoF-like libraries here: ${v:-none}"
+    fi
+    for name in contactAngleFvPatchScalarField interfaceCompression; do
+        l=$(lib_with "$name")
+        if [ -n "$l" ]; then pass "'$name' is in $(basename "$l")"; else wrn "'$name' not found in any library (name may differ in v$EXPECTED_VERSION; the report will show tutorials)"; fi
+    done
+else
+    wrn "FOAM_LIBBIN not set or missing: skipped library lookup"
+fi
+if [ -n "$FOAM_MODULES" ] && [ -d "$FOAM_MODULES/$FOAM_SOLVER" ]; then
+    pass "module source folder: $FOAM_MODULES/$FOAM_SOLVER"
+else
+    wrn "module source folder for $FOAM_SOLVER not found (only matters if you want to read the source)"
+fi
+TUT="$FOAM_TUTORIALS/$FOAM_SOLVER"                       # v14 layout
+[ -d "$TUT" ] || TUT="$FOAM_TUTORIALS/modules/$FOAM_SOLVER"   # older layout
+REF=capillaryRise                                          # laminar VoF with a wall contact angle
+if [ -z "$FOAM_TUTORIALS" ]; then
+    wrn "FOAM_TUTORIALS is not set: cannot look for tutorials"
+elif [ -d "$TUT" ]; then
+    pass "tutorials for $FOAM_SOLVER in $TUT ($(ls "$TUT" | wc -l) cases)"
+    if [ -d "$TUT/$REF" ]; then pass "reference case $REF found"; else wrn "reference case $REF not found in $TUT"; fi
+else
+    wrn "no tutorial folder $TUT (the report will search for VoF tutorials elsewhere)"
+fi
+
+# ------------------------------------------------------------------ 4
+echo "== Parallel run (MPI)"
+if command -v mpirun >/dev/null 2>&1; then
+    if timeout 30 mpirun -np "$NPROCS" true >/dev/null 2>&1; then
+        pass "mpirun starts $NPROCS processes"
+    else
+        bad "mpirun -np $NPROCS failed (try: mpirun -np $NPROCS hostname). Running as root also fails."
+    fi
+else
+    echo "  (skipped: mpirun not found, see above)"
+fi
+
+# ------------------------------------------------------------------ 5
+echo "== Hardware and stability"
+ncpu=$(nproc 2>/dev/null || echo 0)
+if [ "$ncpu" -ge "$NPROCS" ]; then pass "CPU cores: $ncpu (using $NPROCS)"; else bad "only $ncpu cores, config asks for $NPROCS"; fi
+
+free_gb=$(df -Pk . | awk 'NR==2 {printf "%d", $4/1048576}')
+if   [ "$free_gb" -ge 15 ]; then pass "free disk: ${free_gb} GB"
+elif [ "$free_gb" -ge 5 ];  then wrn "free disk ${free_gb} GB (3D runs with movie output want about 15 GB)"
+else bad "free disk only ${free_gb} GB"; fi
+
+if command -v free >/dev/null 2>&1; then
+    mem_gb=$(free -g | awk '/^Mem:/ {print $7}')
+    if [ "${mem_gb:-0}" -ge 2 ]; then pass "available RAM: ${mem_gb} GB"; else wrn "available RAM only ${mem_gb:-?} GB (the 28-cell mesh needs about 1-2 GB)"; fi
+fi
+
+load=$(awk '{print $1}' /proc/loadavg 2>/dev/null)
+if [ -n "$load" ]; then
+    if awk -v l="$load" -v n="$ncpu" 'BEGIN{exit !(l > 0.5*n)}'; then
+        wrn "load average is $load: something else is running; the PC is not idle"
+    else
+        pass "load average $load (PC is idle)"
+    fi
+fi
+
+tmax=0
+for z in /sys/class/thermal/thermal_zone*/temp; do
+    [ -r "$z" ] || continue
+    t=$(cat "$z" 2>/dev/null)
+    [ -n "$t" ] && [ "$t" -gt "$tmax" ] && tmax=$t
+done
+if [ "$tmax" -eq 0 ]; then
+    wrn "cannot read the CPU temperature (install lm-sensors, or ignore)"
+else
+    deg=$((tmax/1000))
+    if   [ "$deg" -le 55 ]; then pass "CPU temperature ${deg} C (cool)"
+    elif [ "$deg" -le 70 ]; then wrn "CPU temperature ${deg} C is warm for an idle PC (fanless): let it cool before a long run"
+    else bad "CPU temperature ${deg} C at idle: let it cool down first"; fi
+fi
+thr=/sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count
+if [ -r "$thr" ]; then
+    n=$(cat "$thr")
+    if [ "${n:-0}" -gt 0 ]; then wrn "the CPU has been thermally throttled $n times since boot"; else pass "no thermal throttling since boot"; fi
+fi
+
+# automatic suspend stopped the NACA 0012 run on 15-16 Oct 2026
+sus=unknown
+if command -v systemctl >/dev/null 2>&1; then
+    out=$(systemctl is-enabled sleep.target suspend.target 2>/dev/null)
+    if [ -z "$out" ]; then sus=unknown
+    elif echo "$out" | grep -qv '^masked'; then sus=possible
+    else sus=masked; fi
+fi
+if [ "$sus" = "masked" ]; then
+    pass "suspend targets are masked: the PC cannot go to sleep"
+else
+    g=""
+    if [ -n "$DBUS_SESSION_BUS_ADDRESS" ] && command -v gsettings >/dev/null 2>&1; then
+        g=$(gsettings get org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 2>/dev/null)
+    fi
+    if [ "$g" = "'nothing'" ]; then
+        pass "desktop Automatic Suspend is off (plugged in)"
+    else
+        wrn "the PC may suspend during a long run (it did on 15-16 Oct). Fix once, either:"
+        echo "         - Settings > Power > Automatic Suspend: Off, or"
+        echo "         - sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target"
+    fi
+fi
+if command -v journalctl >/dev/null 2>&1; then
+    ns=$(timeout 10 journalctl -b 0 -q --no-pager 2>/dev/null | grep -c "PM: suspend entry")
+    if [ "${ns:-0}" -gt 0 ]; then wrn "the system suspended $ns time(s) since this boot"; fi
+fi
+
+echo "== Session safety"
+if [ -n "$SSH_CONNECTION" ] && [ -z "$TMUX" ] && [ -z "$STY" ]; then
+    wrn "you are on SSH without tmux/screen: start long runs with nohup (README) so they survive a disconnect"
+else
+    pass "session is safe for a long run"
+fi
+command -v tmux >/dev/null 2>&1 && pass "tmux available" || wrn "tmux not installed (nohup works too)"
+
+# ------------------------------------------------------------------ 6
+echo "== Tools for post-processing and GitHub (warnings only)"
+if command -v pvbatch >/dev/null 2>&1 || command -v paraview >/dev/null 2>&1; then pass "ParaView found ($(command -v pvbatch || command -v paraview))"; else wrn "ParaView (pvbatch) not found: the movie can be made on your laptop instead"; fi
+command -v ffmpeg >/dev/null 2>&1 && pass "ffmpeg found" || wrn "ffmpeg not found (needed to make the mp4)"
+if python3 -c "import numpy" >/dev/null 2>&1; then pass "python3 numpy"; else wrn "python3 numpy missing (pip install numpy)"; fi
+if python3 -c "import matplotlib" >/dev/null 2>&1; then pass "python3 matplotlib"; else wrn "python3 matplotlib missing (pip install matplotlib)"; fi
+if command -v git >/dev/null 2>&1; then
+    if [ -n "$(git config --global user.name)" ] && [ -n "$(git config --global user.email)" ]; then pass "git user name and email are set"; else wrn "git user.name / user.email not set (needed only when you say 'yukle')"; fi
+else
+    wrn "git not found"
+fi
+
+# ------------------------------------------------------------------ 7
+echo "== Plan numbers from config.sh (an estimate, nothing is run)"
+python3 scripts/estimate.py config.sh 2>&1 | sed 's/^/  /'
+
+# ------------------------------------------------------------------ report
+if [ "$COLLECT" -eq 1 ]; then
+    R=preflight_report.txt
+    dump() {   # dump FILE [bytes]
+        if [ -f "$1" ]; then
+            echo; echo "===== $1 ====="; head -c "${2:-4000}" "$1"; echo
+        fi
+    }
+    {
+        echo "# preflight report $(date '+%Y-%m-%d %H:%M:%S')"
+        uname -a
+        echo; echo "## environment"
+        env | grep -E '^(WM_PROJECT|WM_COMPILER|WM_MPLIB|FOAM_(APPBIN|LIBBIN|MODULES|TUTORIALS|SRC))' | sort
+        echo; echo "## hardware"
+        lscpu 2>/dev/null | grep -E 'Model name|^CPU\(s\)|MHz' ; free -h 2>/dev/null | sed -n 1,2p; df -h . | tail -1
+        echo; echo "## VoF-related libraries"
+        ls "$FOAM_LIBBIN" 2>/dev/null | grep -iE 'vof|interface|twophase|surfacetension|contact'
+        echo; echo "## module folders"
+        ls "$FOAM_MODULES" 2>/dev/null | tr '\n' ' '; echo
+        echo; echo "## foamRun -help (first 40 lines)"
+        foamRun -help 2>&1 | head -40
+        echo; echo "## incompressibleVoF tutorials"
+        if [ -d "$TUT" ]; then ls "$TUT"; fi
+        DB=""; [ -d "$TUT/$REF" ] && DB="$TUT/$REF"
+        echo; echo "## reference case: ${DB:-none found}"
+        if [ -n "$DB" ]; then
+            for f in Allrun constant/phaseProperties constant/momentumTransport constant/g system/controlDict system/fvSchemes system/fvSolution system/blockMeshDict; do dump "$DB/$f" 4000; done
+            for f in "$DB"/constant/physicalProperties.*; do dump "$f" 1500; done
+            for f in "$DB"/0/alpha.* "$DB"/0/p_rgh "$DB"/0/U; do dump "$f" 3000; done
+        fi
+        echo; echo "## tutorials that use a contact angle"
+        CA=$(grep -rlE --include='alpha*' 'type +[A-Za-z]*[cC]ontactAngle' "$FOAM_TUTORIALS" 2>/dev/null | head -5)
+        echo "${CA:-none}"
+        first=$(echo "$CA" | head -1)
+        if [ -n "$first" ]; then
+            dump "$first" 3000
+            dump "$(dirname "$first")/../constant/phaseProperties" 2500
+        fi
+    } > "$R" 2>&1
+    echo
+    echo "Report written: $(pwd)/$R ($(wc -c < "$R") bytes). Send this file back."
+fi
+
+echo
+echo "Summary: $ok OK, $warn warnings, $fail failures"
+if [ "$fail" -ne 0 ]; then echo "Fix the failures before any run."; exit 1; fi
